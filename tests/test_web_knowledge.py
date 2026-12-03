@@ -1,4 +1,8 @@
 import os
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Barrier
 import sys
 import tempfile
 import unittest
@@ -26,6 +30,37 @@ class WebKnowledgeTests(unittest.TestCase):
                 self.assertEqual(store.search('unmatched'), [])
             store.database_path.unlink()
 
+
+    def test_concurrent_approvals_index_once_and_release_sqlite_before_embedding(self):
+        from cerebro_core.web_knowledge import WebKnowledgeStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = WebKnowledgeStore(directory)
+            doc = store.record_pending(url="https://example.com", title="Tempo",
+                                       text="Rhythm practice", fetched_at=1.0)
+            barrier = Barrier(2)
+            observed = []
+            # A second database writer must be able to proceed during inference.
+            def embed(**kwargs):
+                with closing(sqlite3.connect(store.database_path, timeout=0)) as reader:
+                    status = reader.execute("SELECT status FROM documents WHERE id=?", (doc,)).fetchone()[0]
+                    reader.execute("BEGIN IMMEDIATE")
+                    observed.append(status)
+                    reader.rollback()
+                return True
+
+            def approve(timestamp):
+                barrier.wait(timeout=5)
+                return store.approve(doc, approved_at=timestamp)
+
+            with patch("cerebro_core.web_knowledge.VectorEngine") as engine:
+                engine.return_value.upsert.side_effect = embed
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    records = list(pool.map(approve, [2.0, 3.0]))
+                self.assertEqual(observed, ["approved"])
+                self.assertEqual(records[0]["approved_at"], records[1]["approved_at"])
+                with closing(store._connect()) as conn:
+                    self.assertEqual(conn.execute("SELECT count(*) FROM document_search WHERE id=?", (doc,)).fetchone()[0], 1)
 
     def test_public_url_validation_rejects_local_and_credentialed_targets(self):
         from cerebro_core.web_knowledge import UnsafeWebTarget, validate_public_url

@@ -6,7 +6,6 @@ import os
 import shutil
 import subprocess
 import sys
-import uuid
 from pathlib import Path
 from typing import Final
 
@@ -113,19 +112,20 @@ def _create_verified_venv(target_dir: Path, explicit: Path | None) -> Path:
         raise FileExistsError("Ya existe venv; no se sustituye automáticamente")
     errors: list[str] = []
     for interpreter in _candidate_interpreters(explicit):
-        staging = target_dir / f".venv-candidate-{uuid.uuid4().hex}"
+        # Launchers and activation scripts store absolute paths. Reserve the
+        # final directory exclusively so only this attempt can clean it up.
+        final_venv.mkdir()
         try:
-            subprocess.run([str(interpreter), "-m", "venv", str(staging)], check=True)
-            venv_python = _venv_python(staging)
+            subprocess.run([str(interpreter), "-m", "venv", str(final_venv)], check=True)
+            venv_python = _venv_python(final_venv)
             subprocess.run(
                 [str(venv_python), "-c", "import encodings, sys; assert sys.version_info >= (3, 11)"],
                 check=True,
             )
-            staging.replace(final_venv)
-            return _venv_python(final_venv)
+            return venv_python
         except (OSError, subprocess.CalledProcessError) as error:
             errors.append(f"{interpreter.name}: {error}")
-            shutil.rmtree(staging, ignore_errors=True)
+            shutil.rmtree(final_venv)
     detail = "; ".join(errors) if errors else "no se encontró un intérprete Python válido"
     raise RuntimeError(f"No se pudo crear un entorno Python verificable: {detail}")
 

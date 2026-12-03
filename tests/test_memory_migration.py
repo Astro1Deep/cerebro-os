@@ -111,3 +111,107 @@ def test_candidate_lock_prevents_concurrent_writer_then_can_resume():
                     migrate(source, target, 'memory', apply=True)
                 lock.rollback()
             assert migrate(source, target, 'memory', apply=True)['candidate_records'] == 2
+
+
+@pytest.fixture
+def candidate_model(monkeypatch):
+    identity = 'verified-A'
+    monkeypatch.setattr('cerebro_core.memory_migration._ollama_embedding_identity', lambda: identity)
+    monkeypatch.setattr('cerebro_core.vector_engine._ollama_embedding_identity', lambda: identity)
+    monkeypatch.setattr(VectorEngine, 'get_embedding', lambda self, text: [1.] + [0.] * 1023)
+    return identity
+
+
+def memory_paths(tmp_path):
+    source = tmp_path / 'source' / 'memory.db'
+    source.parent.mkdir()
+    create_source(source)
+    return source, tmp_path / 'candidate'
+
+
+def candidate_table(target, identity):
+    engine = VectorEngine(root=target / 'lancedb', default_table='migration_candidate')
+    return engine.get_table(identity=identity, create=True)
+
+
+@pytest.mark.parametrize(('column', 'replacement'), [
+    ('id', 'substituted'), ('id', '2'), ('text', 'Different content'),
+    ('source', 'different_origin'), ('created_at', 99.0),
+    ('metadata_json', '{"extra":"unapproved"}'), ('vector', [0., 1.] + [0.] * 1022),
+], ids=['new-id', 'duplicate-id', 'text', 'source', 'timestamp', 'metadata', 'vector'])
+def test_resume_rejects_substitutions_with_unchanged_count(tmp_path, candidate_model, column, replacement):
+    source, target = memory_paths(tmp_path)
+    migrate(source, target, 'memory', apply=True)
+    table = candidate_table(target, candidate_model)
+    row = table.search().where("id = '1'").to_list()[0]
+    table.delete("id = '1'")
+    row[column] = replacement
+    table.add([row])
+    assert table.count_rows() == 2
+    with pytest.raises(MigrationError, match='Candidate'):
+        migrate(source, target, 'memory', apply=True)
+
+
+def test_empty_snapshot_cannot_accept_existing_rows(tmp_path, candidate_model):
+    source, target = memory_paths(tmp_path)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute('DELETE FROM memories')
+    assert migrate(source, target, 'memory', apply=True)['candidate_records'] == 0
+    engine = VectorEngine(root=target / 'lancedb', default_table='migration_candidate')
+    assert engine.upsert('unexpected', text='Unexpected')
+    with pytest.raises(MigrationError, match='Candidate'):
+        migrate(source, target, 'memory', apply=True)
+
+
+def test_legacy_id_only_checkpoint_verifies_existing_vectors_before_sealing(tmp_path, candidate_model):
+    source, target = memory_paths(tmp_path)
+    migrate(source, target, 'memory', apply=True)
+    with closing(sqlite3.connect(target / 'migration.sqlite3')) as db, db:
+        db.execute('CREATE TABLE legacy_completed (id TEXT PRIMARY KEY)')
+        db.execute('INSERT INTO legacy_completed SELECT id FROM completed')
+        db.execute('DROP TABLE completed')
+        db.execute('ALTER TABLE legacy_completed RENAME TO completed')
+
+    table = candidate_table(target, candidate_model)
+    original = table.search().where("id = '1'").to_list()[0]
+    table.delete("id = '1'")
+    table.add([{**original, 'vector': [0., 1.] + [0.] * 1022}])
+    with pytest.raises(MigrationError, match='Candidate vector'):
+        migrate(source, target, 'memory', apply=True)
+    table.delete("id = '1'")
+    table.add([original])
+    assert migrate(source, target, 'memory', apply=True)['candidate_records'] == 2
+    with patch.object(VectorEngine, 'get_embedding', side_effect=AssertionError('unexpected re-embedding')):
+        assert migrate(source, target, 'memory', apply=True)['candidate_records'] == 2
+
+
+def test_incorrect_vector_written_on_first_apply_is_rejected_and_retry_succeeds(tmp_path, candidate_model):
+    source, target = memory_paths(tmp_path)
+    upsert = VectorEngine.upsert
+
+    def substitute_first_embedding(self, *args, **kwargs):
+        if kwargs['doc_id'] == '1':
+            kwargs['vector'] = [0., 1.] + [0.] * 1022
+        return upsert(self, *args, **kwargs)
+
+    with patch.object(VectorEngine, 'upsert', substitute_first_embedding):
+        with pytest.raises(MigrationError, match='Candidate vector'):
+            migrate(source, target, 'memory', apply=True)
+    assert migrate(source, target, 'memory', apply=True)['candidate_records'] == 2
+
+
+def test_approved_web_metadata_must_match_source(tmp_path, candidate_model):
+    source = tmp_path / 'source' / 'web.db'
+    source.parent.mkdir()
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute('CREATE TABLE documents (id TEXT, text TEXT, url TEXT, title TEXT, approved_at REAL, status TEXT)')
+        db.execute('INSERT INTO documents VALUES (?,?,?,?,?,?)',
+                   ('a', 'Approved content', 'https://example.com', 'Approved', 1.0, 'approved'))
+    target = tmp_path / 'candidate'
+    assert migrate(source, target, 'web-approved', apply=True)['candidate_records'] == 1
+    table = candidate_table(target, candidate_model)
+    row = table.search().to_list()[0]
+    table.delete("id = 'a'")
+    table.add([{**row, 'metadata_json': '{"url":"https://other.example","title":"Approved"}'}])
+    with pytest.raises(MigrationError, match='Candidate content'):
+        migrate(source, target, 'web-approved', apply=True)

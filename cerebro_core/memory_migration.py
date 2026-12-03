@@ -13,7 +13,9 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
-from cerebro_core.vector_engine import VectorEngine, _ollama_embedding_identity
+import numpy as np
+
+from cerebro_core.vector_engine import EMBED_DIM, VectorEngine, _ollama_embedding_identity
 
 
 class MigrationError(RuntimeError):
@@ -48,6 +50,36 @@ def _snapshot_digest(records: list[dict[str, Any]], kind: str) -> str:
     return hashlib.sha256(value.encode('utf-8')).hexdigest()
 
 
+def _vector_digest(vector: Any) -> str:
+    values = np.asarray(vector, dtype='<f4')
+    if values.shape != (EMBED_DIM,) or not np.isfinite(values).all() or not values.any():
+        raise MigrationError('Candidate embedding is invalid')
+    return hashlib.sha256(values.tobytes()).hexdigest()
+
+
+def _verify_candidate(table, records: list[dict[str, Any]], receipts: dict[str, str]) -> None:
+    remaining = {record['id']: record for record in records}
+    with table.search().to_batches(batch_size=64) as batches:
+        for batch in batches:
+            for row in batch.to_pylist():
+                item = remaining.pop(row['id'], None)
+                if item is None:
+                    raise MigrationError('Candidate contains an unexpected or duplicate ID')
+                metadata = item['metadata']
+                extras = {k: v for k, v in metadata.items() if k not in ('source', 'created_at')}
+                try:
+                    stored_extras = json.loads(row['metadata_json'])
+                except (ValueError, TypeError) as exc:
+                    raise MigrationError('Candidate metadata is invalid') from exc
+                if (row['text'] != item['text'] or row['source'] != str(metadata['source'])
+                        or row['created_at'] != float(metadata['created_at']) or stored_extras != extras):
+                    raise MigrationError('Candidate content differs from the source snapshot')
+                if _vector_digest(row['vector']) != receipts[item['id']]:
+                    raise MigrationError('Candidate vector differs from its embedding receipt')
+    if remaining:
+        raise MigrationError('Candidate is missing records from the source snapshot')
+
+
 def migrate(source: Path, destination: Path, kind: str, *, apply: bool = False) -> dict[str, Any]:
     source = source.expanduser().resolve(strict=True)
     destination = destination.expanduser().resolve()
@@ -70,7 +102,6 @@ def migrate(source: Path, destination: Path, kind: str, *, apply: bool = False) 
         raise MigrationError('Candidate state and index paths must not be symbolic links')
     with closing(sqlite3.connect(str(state_file), timeout=1)) as state:
         state.execute('CREATE TABLE IF NOT EXISTS migration (singleton INTEGER PRIMARY KEY CHECK(singleton=1), source_digest TEXT NOT NULL, kind TEXT NOT NULL, identity TEXT NOT NULL)')
-        state.execute('CREATE TABLE IF NOT EXISTS completed (id TEXT PRIMARY KEY)')
         state.commit()
         try:
             state.execute('BEGIN IMMEDIATE')
@@ -86,21 +117,36 @@ def migrate(source: Path, destination: Path, kind: str, *, apply: bool = False) 
             state.execute('BEGIN IMMEDIATE')
             if state.execute('SELECT source_digest, kind, identity FROM migration WHERE singleton=1').fetchone() != expected:
                 raise MigrationError('Candidate contract changed')
+            state.execute('CREATE TABLE IF NOT EXISTS completed (id TEXT PRIMARY KEY, vector_sha256 TEXT)')
+            if 'vector_sha256' not in {r[1] for r in state.execute('PRAGMA table_info(completed)')}:
+                state.execute('ALTER TABLE completed ADD COLUMN vector_sha256 TEXT')
             engine = VectorEngine(root=destination / 'lancedb', default_table='migration_candidate')
-            completed = {row[0] for row in state.execute('SELECT id FROM completed')}
+            receipts = dict(state.execute('SELECT id, vector_sha256 FROM completed'))
+            if receipts.keys() - {item['id'] for item in records}:
+                raise MigrationError('Candidate checkpoints contain an unexpected ID')
             for item in records:
-                if item['id'] in completed:
+                doc_id = item['id']
+                if receipts.get(doc_id) is not None:
                     continue
                 if _ollama_embedding_identity() != identity:
                     raise MigrationError('Model identity changed during migration')
-                if not engine.upsert(doc_id=item['id'], text=item['text'], metadata=item['metadata']):
-                    raise MigrationError('Embedding or candidate write failed; resume with the same snapshot and identity')
-                state.execute('INSERT OR IGNORE INTO completed(id) VALUES (?)', (item['id'],))
+                vector = engine.get_embedding(item['text'])
+                if vector is None:
+                    raise MigrationError('Embedding failed; resume with the same snapshot and identity')
+                receipt = _vector_digest(vector)
+                # Older checkpoints only stored IDs. Compare their existing rows
+                # against a fresh embedding before accepting a receipt for them.
+                if doc_id not in receipts and not engine.upsert(
+                    doc_id=doc_id, text=item['text'], metadata=item['metadata'],
+                    vector=vector, vector_identity=identity,
+                ):
+                    raise MigrationError('Candidate write failed; resume with the same snapshot and identity')
+                state.execute('INSERT OR REPLACE INTO completed(id, vector_sha256) VALUES (?, ?)', (doc_id, receipt))
+                receipts[doc_id] = receipt
             if _ollama_embedding_identity() != identity:
                 raise MigrationError('Model identity changed during migration')
-            table = engine.get_table(identity=identity, create=bool(records)) if records else None
-            if table is not None and table.count_rows() != len(records):
-                raise MigrationError('Candidate count does not match the source snapshot')
+            table = engine.get_table(identity=identity, create=True)
+            _verify_candidate(table, records, receipts)
             state.commit()
         except Exception:
             state.rollback()
