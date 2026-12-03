@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import logging
@@ -27,7 +28,9 @@ def _get_embedding_model():
             if isinstance(texts, str):
                 texts = [texts]
             for t in texts:
-                vec = ve.get_embedding(t) or [0.0] * 1024
+                vec = ve.get_embedding(t)
+                if vec is None:
+                    raise PersistentMemoryError("Embedding unavailable")
                 vectors.append(vec)
             return np.array(vectors)
     return EmbeddingModelWrapper()
@@ -65,7 +68,7 @@ class PersistentMemoryStore:
         return connection
 
     def _initialise(self) -> None:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS memories (
@@ -76,6 +79,7 @@ class PersistentMemoryStore:
                 )
                 """
             )
+            connection.execute("CREATE TABLE IF NOT EXISTS deleted_memories (id TEXT PRIMARY KEY)")
             try:
                 connection.execute(
                     """
@@ -86,10 +90,17 @@ class PersistentMemoryStore:
                     )
                     """
                 )
-                row_fts = connection.execute("SELECT count(*) FROM memories_fts").fetchone()
-                row_mem = connection.execute("SELECT count(*) FROM memories").fetchone()
-                if row_fts and row_mem and row_fts[0] < row_mem[0]:
-                    connection.execute("INSERT OR IGNORE INTO memories_fts(id, text) SELECT id, text FROM memories")
+                inconsistent = connection.execute("""
+                    SELECT 1 FROM (
+                        SELECT id, text, count(*) FROM memories_fts GROUP BY id, text
+                        EXCEPT SELECT id, text, 1 FROM memories
+                    ) UNION ALL SELECT 1 FROM (
+                        SELECT id, text FROM memories EXCEPT SELECT id, text FROM memories_fts
+                    ) LIMIT 1
+                """).fetchone()
+                if inconsistent:
+                    connection.execute("DELETE FROM memories_fts")
+                    connection.execute("INSERT INTO memories_fts(id, text) SELECT id, text FROM memories")
             except Exception as e:
                 logger.debug("FTS5 table initialization: %s", e)
         if self.database_path.exists():
@@ -129,7 +140,7 @@ class PersistentMemoryStore:
 
         identifier = hashlib.sha256(f"{clean}\n{timestamp:.6f}".encode("utf-8")).hexdigest()[:16]
 
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             connection.execute(
                 "INSERT INTO memories(id, text, source, created_at) VALUES (?, ?, ?, ?)",
                 (identifier, clean, source, timestamp),
@@ -160,7 +171,7 @@ class PersistentMemoryStore:
             return []
         fts_query = " OR ".join(f'"{t}"' for t in clean_tokens)
         try:
-            with self._connect() as connection:
+            with closing(self._connect()) as connection, connection:
                 rows = connection.execute(
                     """
                     SELECT m.id, m.text, m.source, m.created_at, bm25(memories_fts) AS bm25_rank
@@ -177,6 +188,33 @@ class PersistentMemoryStore:
             logger.debug("[PersistentMemoryStore] BM25 FTS5 search error: %s", exc)
             return []
 
+    def _live_vector_results(self, query: str, limit: int) -> list[dict[str, Any]]:
+        hits = self.vector_engine.search(text=query, limit=max(15, limit * 2))
+        if not hits:
+            return []
+        live = []
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            for hit in hits:
+                identifier = hit.get("id")
+                row = connection.execute("SELECT text, source, created_at FROM memories WHERE id=?", (identifier,)).fetchone()
+                if row is not None:
+                    if row["text"] != hit.get("text"):
+                        continue
+                    live.append({**hit, **dict(row)})
+                elif not connection.execute("SELECT 1 FROM deleted_memories WHERE id=?", (identifier,)).fetchone():
+                    # Old SQLite-owned vectors predate tombstones. Their ID is derived
+                    # from text and timestamp; independently imported history can remain.
+                    created = hit.get("created_at")
+                    if isinstance(created, (int, float)):
+                        original = f"{hit.get('text', '')}\n{created:.6f}".encode()
+                        if hashlib.sha256(original).hexdigest()[:16] == identifier:
+                            continue
+                    live.append(hit)
+                if len(live) >= limit:
+                    break
+        return live
+
     def search_rrf(self, query: str, *, limit: int = 4, rrf_k: int = 60) -> list[dict[str, object]]:
         """
         Búsqueda Híbrida RRF (Reciprocal Rank Fusion).
@@ -192,7 +230,7 @@ class PersistentMemoryStore:
 
         candidate_k = max(limit * 3, 15)
         # 1. Búsqueda vectorial densa (FAISS L1 Hot Cache + LanceDB L2)
-        vector_results = self.vector_engine.search(text=query_clean, limit=candidate_k)
+        vector_results = self._live_vector_results(query_clean, candidate_k)
 
         # 2. Búsqueda léxica dispersa BM25 (SQLite FTS5)
         bm25_results = self._bm25_search(query_clean, limit=candidate_k)
@@ -263,7 +301,14 @@ class PersistentMemoryStore:
         if not query_clean or limit <= 0:
             return []
 
-        results = self.vector_engine.search(text=query_clean, limit=limit)
+        results = self._live_vector_results(query_clean, limit)
+        if not results:
+            # Preserve access to stored text when the embedding service is offline.
+            # The label prevents lexical matches being mistaken for vector scores.
+            return [{"id": row["id"], "text": row["text"], "source": row["source"],
+                     "score": None, "created_at": row["created_at"],
+                     "retrieval_method": "lexical"}
+                    for row in self._bm25_search(query_clean, limit=limit)]
         
         memories = []
         for r in results:
@@ -283,7 +328,7 @@ class PersistentMemoryStore:
     def list_recent(self, *, limit: int = 20) -> list[dict[str, object]]:
         if not isinstance(limit, int) or limit < 1 or limit > 100:
             raise PersistentMemoryError("El límite de recuerdos recientes debe ser entre 1 y 100")
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             rows = connection.execute(
                 "SELECT id, text, source, created_at FROM memories ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()
@@ -294,10 +339,11 @@ class PersistentMemoryStore:
             return False
 
         found = False
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
             cur = connection.execute("DELETE FROM memories WHERE id = ?", (identifier,))
             if cur.rowcount > 0:
                 found = True
+                connection.execute("INSERT OR IGNORE INTO deleted_memories(id) VALUES (?)", (identifier,))
                 try:
                     connection.execute("DELETE FROM memories_fts WHERE id = ?", (identifier,))
                 except Exception:

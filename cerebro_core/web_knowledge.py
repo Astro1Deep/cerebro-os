@@ -336,32 +336,31 @@ class WebKnowledgeStore:
         return dict(row)
 
     def approve(self, identifier: str, *, approved_at: float | None = None) -> dict[str, object]:
-        record = self.get_document(identifier)
-        if record["status"] == "approved":
-            return record
         timestamp = datetime.now(timezone.utc).timestamp() if approved_at is None else approved_at
         with closing(self._connect()) as connection, connection:
-            connection.execute("UPDATE documents SET status = 'approved', approved_at = ? WHERE id = ?", (timestamp, identifier))
+            changed = connection.execute(
+                "UPDATE documents SET status='approved', approved_at=? WHERE id=? AND status='pending'",
+                (timestamp, identifier),
+            ).rowcount
+            row = connection.execute("SELECT * FROM documents WHERE id=?", (identifier,)).fetchone()
+            if row is None:
+                raise WebKnowledgeError("no existe ese documento de conocimiento")
+            record = dict(row)
+            if not changed:
+                return record
             connection.execute(
                 "INSERT INTO document_search(id, title, text) VALUES (?, ?, ?)",
-                (record["id"], record["title"], record["text"]),
+                (identifier, record["title"], record["text"]),
             )
-            try:
-                lancedb_root = self.root / "lancedb" if hasattr(self, "root") else Path("~/.mlx-stack/knowledge/lancedb").expanduser()
-                engine = VectorEngine(root=lancedb_root)
-                engine.upsert(
-                    doc_id=identifier, 
-                    text=record["text"][:2000], 
-                    metadata={
-                        "source": "web_knowledge",
-                        "url": record["url"],
-                        "title": record["title"],
-                        "status": "approved"
-                    }
-                )
-            except Exception as e:
-                logger.debug("[WebKnowledge] Vector Engine error: %s", e)
-        return self.get_document(identifier)
+        try:
+            VectorEngine(root=self.root / "lancedb").upsert(
+                doc_id=identifier, text=record["text"][:2000],
+                metadata={"source": "web_knowledge", "url": record["url"],
+                          "title": record["title"], "status": "approved"},
+            )
+        except Exception as exc:
+            logger.debug("[WebKnowledge] Vector Engine error: %s", exc)
+        return record
 
     @staticmethod
     def _fts_query(query: str) -> str:
